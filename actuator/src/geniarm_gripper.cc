@@ -38,11 +38,10 @@ bool GeniArmGripper::SendCommand(const GripperCommand& command) {
 }
 
 bool GeniArmGripper::ReceiveState(GripperState& state) {
-  static auto last_request_time = std::chrono::steady_clock::now();
   auto now = std::chrono::steady_clock::now();
-  if (now - last_request_time > std::chrono::milliseconds(100)) {
+  if (!last_request_time_.has_value() || now - last_request_time_.value() > std::chrono::milliseconds(20)) {
     motor_driver_.RequestState();
-    last_request_time = now;
+    last_request_time_ = now;
   }
 
   DmMotorDriver::MotorState motor_state;

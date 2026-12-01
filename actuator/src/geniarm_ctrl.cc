@@ -45,7 +45,7 @@ bool GeniArmCtrl::SetJointState(const ArmCtrlBase::JointCommand& joint_cmd) {
 bool GeniArmCtrl::GetJointState(ArmCtrlBase::JointState& joint_state) {
   auto now = std::chrono::steady_clock::now();
 
-  if (!last_request_time_.has_value() || now - last_request_time_.value() > std::chrono::milliseconds(100)) {
+  if (!last_request_time_.has_value() || now - last_request_time_.value() > std::chrono::milliseconds(20)) {
     for (auto& motor : motor_driver_) {
       motor.RequestState();
     }

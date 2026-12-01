@@ -1,4 +1,5 @@
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <csignal>
 #include <cstdlib>
@@ -6,6 +7,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "actuator_manager.h"
@@ -15,6 +17,11 @@ namespace {
 
 constexpr double kZeroPosTol = 0.001;  // rad，与控制层 CalibrateZero 的验证容差一致
 constexpr int kArmJointNum = 6;
+constexpr int kReadTimeoutMs = 400;    // 等待 CAN 反馈帧的超时时间
+constexpr int kReadPollMs = 20;        // 轮询间隔
+
+// 读状态超时后的排查提示（本体与夹爪共用，保持输出风格一致）
+const char* const kStateReadHint = "  请检查 CAN 总线连接、电机供电，以及配置中的 motor_id / feedback_id。\n";
 
 std::atomic<bool> g_running{true};
 
@@ -81,6 +88,37 @@ bool CheckMainProgramStopped(bool force) {
 }
 
 // ---------------------------------------------------------------------------
+// 轮询等待 CAN 反馈帧就绪（冷启动时首帧尚未回传，需短暂等待）
+// ---------------------------------------------------------------------------
+bool WaitArmState(const std::shared_ptr<ArmCtrlBase>& arm, ArmCtrlBase::JointState& state) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kReadTimeoutMs);
+  while (g_running) {
+    if (arm->GetJointState(state)) {
+      return true;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(kReadPollMs));
+  }
+  return false;
+}
+
+bool WaitGripperState(const std::shared_ptr<GripperCtrlBase>& gripper, GripperCtrlBase::GripperState& state) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kReadTimeoutMs);
+  while (g_running) {
+    if (gripper->ReceiveState(state)) {
+      return true;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(kReadPollMs));
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
 // 状态与结果的表格输出
 // ---------------------------------------------------------------------------
 void PrintArmState(const std::string& title, const ArmCtrlBase::JointState& state,
@@ -94,6 +132,15 @@ void PrintArmState(const std::string& title, const ArmCtrlBase::JointState& stat
     fmt::print("{}{}{:>16.5f}{:>16.5f}{:>14.5f}\n", Pad(std::to_string(i), 6), Pad(name, 22),
                state.position[i], state.velocity[i], state.effort[i]);
   }
+}
+
+void PrintGripperState(const std::string& title, const GripperCtrlBase::GripperState& state) {
+  fmt::print("\n>>> {}\n", title);
+  fmt::print("{}{}{}{}\n", Pad("部件", 12), Pad("位置(rad)", 16),
+             Pad("速度(rad/s)", 16), Pad("力矩(N·m)", 14));
+  PrintLine();
+  fmt::print("{}{:>16.5f}{:>16.5f}{:>14.5f}\n", Pad("夹爪", 12),
+             state.position, state.velocity, state.effort);
 }
 
 void PrintArmResult(uint32_t verified_mask, const ArmCtrlBase::JointState& state,
@@ -141,7 +188,8 @@ void PrintArmResult(uint32_t verified_mask, const ArmCtrlBase::JointState& state
 
 void PrintGripperResult(bool ok, const GripperCtrlBase::GripperState& state) {
   fmt::print("\n>>> 标零结果\n");
-  fmt::print("{}{}{}\n", Pad("部件", 12), Pad("标零", 10), Pad("当前读数(rad)", 16));
+  fmt::print("{}{}{}{}\n", Pad("部件", 12), Pad("标零", 10), Pad("当前读数(rad)", 16),
+             Pad("偏差判定", 12));
   PrintLine();
   fmt::print("{}", Pad("夹爪", 12));
   if (ok) {
@@ -149,7 +197,14 @@ void PrintGripperResult(bool ok, const GripperCtrlBase::GripperState& state) {
   } else {
     fmt::print("{}{}{}", Ansi::kRed, Pad("失败", 10), Ansi::kReset);
   }
-  fmt::print("{:>16.5f}\n", state.position);
+  const bool within = std::fabs(state.position) <= kZeroPosTol;
+  fmt::print("{:>16.5f}{}", state.position, Pad("", 4));
+  if (within) {
+    fmt::print("{}{}{}", Ansi::kGreen, "≈0 通过", Ansi::kReset);
+  } else {
+    fmt::print("{}{}{}", Ansi::kYellow, "超出容差", Ansi::kReset);
+  }
+  fmt::print("\n");
   PrintLine();
 }
 
@@ -158,8 +213,10 @@ void PrintGripperResult(bool ok, const GripperCtrlBase::GripperState& state) {
 // ---------------------------------------------------------------------------
 void DoArmZero(const std::shared_ptr<ArmCtrlBase>& arm, const std::vector<std::string>& names) {
   ArmCtrlBase::JointState before;
-  if (!arm->GetJointState(before)) {
-    fmt::print("{}错误：读取当前关节状态失败，无法进行标零{}\n", Ansi::kRed, Ansi::kReset);
+  if (!WaitArmState(arm, before)) {
+    fmt::print("{}错误：{} ms 内未收到关节状态反馈，无法进行标零{}\n", Ansi::kRed,
+               kReadTimeoutMs, Ansi::kReset);
+    fmt::print("{}", kStateReadHint);
     return;
   }
   PrintArmState("标零前位置快照", before, names);
@@ -174,26 +231,39 @@ void DoArmZero(const std::shared_ptr<ArmCtrlBase>& arm, const std::vector<std::s
   const uint32_t verified_mask = arm->CalibrateZero();
 
   ArmCtrlBase::JointState after;
-  if (!arm->GetJointState(after)) {
-    fmt::print("{}错误：标零后读取关节状态失败，无法验证实际位置{}\n", Ansi::kRed, Ansi::kReset);
+  if (!WaitArmState(arm, after)) {
+    fmt::print("{}错误：标零后 {} ms 内未收到关节状态反馈，无法验证实际位置{}\n", Ansi::kRed,
+               kReadTimeoutMs, Ansi::kReset);
+    fmt::print("{}", kStateReadHint);
     return;
   }
   PrintArmResult(verified_mask, after, names);
 }
 
 void DoGripperZero(const std::shared_ptr<GripperCtrlBase>& gripper) {
+  GripperCtrlBase::GripperState before;
+  if (!WaitGripperState(gripper, before)) {
+    fmt::print("{}错误：{} ms 内未收到夹爪状态反馈，无法进行标零{}\n", Ansi::kRed,
+               kReadTimeoutMs, Ansi::kReset);
+    fmt::print("{}", kStateReadHint);
+    return;
+  }
+  PrintGripperState("标零前位置快照", before);
+
   fmt::print("\n>>> 请确认夹爪处于期望的零位姿态，按回车开始标零...");
   std::cin.get();
   if (!g_running) {
     return;
   }
 
-  fmt::print(">>> 正在标零夹爪...\n");
+  fmt::print(">>> 正在标零夹爪（发送置零指令 + 回读验证）...\n");
   const bool ok = gripper->CalibrateZero();
 
   GripperCtrlBase::GripperState after;
-  if (!gripper->ReceiveState(after)) {
-    fmt::print("{}错误：标零后读取夹爪状态失败{}\n", Ansi::kRed, Ansi::kReset);
+  if (!WaitGripperState(gripper, after)) {
+    fmt::print("{}错误：标零后 {} ms 内未收到夹爪状态反馈，无法验证实际位置{}\n", Ansi::kRed,
+               kReadTimeoutMs, Ansi::kReset);
+    fmt::print("{}", kStateReadHint);
     return;
   }
   PrintGripperResult(ok, after);

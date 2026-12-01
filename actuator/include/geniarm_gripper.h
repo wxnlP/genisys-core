@@ -1,5 +1,7 @@
 #pragma once
 
+#include <chrono>
+#include <optional>
 #include "dm_motor_driver.h"
 #include "gripper_ctrl_base.h"
 
@@ -17,4 +19,5 @@ class GeniArmGripper : public GripperCtrlBase {
 
  private:
   DmMotorDriver& motor_driver_;
+  std::optional<std::chrono::steady_clock::time_point> last_request_time_;
 };

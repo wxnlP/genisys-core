@@ -206,7 +206,7 @@ int GripperController::ForceControl(const ForceControlParams& params) {
       if (++confirm >= force_config_.contact_ticks) {
         contact = true;
         ARM_LOG_INFO("[Gripper] 接触确认，位置 {:.4f} rad, 速度 {:.4f}, 反馈力矩 {:.4f} N·m",
-               x, v, tau);
+                     x, v, tau);
         break;
       }
     } else {
